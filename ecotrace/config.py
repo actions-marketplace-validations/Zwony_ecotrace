@@ -6,7 +6,11 @@ DEFAULT_GPU_TDP_AMD_W = 75.0
 DEFAULT_GPU_TDP_UNKNOWN_W = 100.0
 DEFAULT_CARBON_INTENSITY = 475
 DEFAULT_REGION = "GLOBAL"
-USER_AGENT = "EcoTrace/1.1.0"
+try:
+    from ecotrace import __version__ as _pkg_version
+    USER_AGENT = f"EcoTrace/{_pkg_version}"
+except ImportError:
+    USER_AGENT = "EcoTrace/1.5.1"
 
 def load_constants(json_path):
     """Loads constants from the JSON configuration file.
@@ -81,14 +85,7 @@ def load_gpu_tdp_defaults(constants_data):
     })
 
 
-# ============================================================================
-# Live Grid API — Electricity Maps Integration (v6.0)
-# ============================================================================
-
-# --- ISO 3166-1 Alpha-2 → Electricity Maps Zone ID mapping ------------------
-# Maps standard country codes used by EcoTrace to the zone identifiers
-# expected by the Electricity Maps API. Countries with multiple grids
-# (e.g. US, CA, AU) default to a representative national zone.
+# ISO 3166-1 Alpha-2 to Electricity Maps Zone ID mapping
 ZONE_MAPPING = {
     "TR": "TR",       "DE": "DE",       "FR": "FR",
     "US": "US-MIDA-PJM",  "GB": "GB",  "IN": "IN-NO",
@@ -108,10 +105,6 @@ ZONE_MAPPING = {
     "GR": "GR",       "UA": "UA",
 }
 
-# --- API Configuration -------------------------------------------------------
-# Developer Note: We chose Electricity Maps because they provide the most 
-# scientifically rigorous grid data, even if it requires a manual API key.
-# Accuracy over convenience.
 ELECTRICITY_MAPS_API_URL = "https://api.electricitymaps.com/v3/carbon-intensity/latest"
 GRID_API_REQUEST_TIMEOUT_S = 5  # Maximum wait for API response (seconds)
 GRID_CACHE_TTL_S = 3600         # Cache duration: 1 hour (seconds)
@@ -179,10 +172,43 @@ def identify_user_region():
     """Attempts to auto-detect the user's current region via IP address."""
     try:
         import requests  # type: ignore
-        api_url = "http://ip-api.com/json/?fields=countryCode"
+        api_url = "https://ip-api.com/json/?fields=countryCode"
         response = requests.get(api_url, headers={"User-Agent": USER_AGENT}, timeout=2)
         response.raise_for_status()
         data = response.json()
         return data.get("countryCode")
     except Exception:
         return None
+
+
+def get_cli_config_path():
+    """Returns the absolute file system path to the CLI configuration file (~/.ecotrace/config.json)."""
+    home = os.path.expanduser("~")
+    return os.path.join(home, ".ecotrace", "config.json")
+
+def load_cli_config(config_path=None):
+    """Loads stored CLI credentials and settings.
+
+    Returns:
+        dict: Config values (e.g. {'api_key': 'eco_usr_...', 'endpoint': '...'}), or empty dict if not found.
+    """
+    path = config_path or get_cli_config_path()
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {}
+
+def save_cli_config(data, config_path=None):
+    """Saves CLI credentials and settings to ~/.ecotrace/config.json."""
+    path = config_path or get_cli_config_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+        return True
+    except Exception:
+        return False
+

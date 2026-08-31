@@ -1,32 +1,41 @@
 # EcoTrace: Continuous Carbon Instrumentation Engine
 # Established accuracy for scalable carbon observability.
 import os
+import sys
 import time
 import psutil
 import csv
+import uuid
 import inspect
 from contextlib import contextmanager
 from datetime import datetime
 from .config import (load_constants, validate_region_code, resolve_carbon_intensity,
                       load_gpu_tdp_defaults, fetch_live_carbon_intensity, GRID_CACHE_TTL_S,
-                      identify_user_region, DEFAULT_REGION)
+                      identify_user_region, DEFAULT_REGION, load_cli_config)
 import functools
 import asyncio
 import threading
+import weakref
+import atexit
 from concurrent.futures import ThreadPoolExecutor
 from collections import deque
-import tempfile
 
 from .logger import logger
-from .exceptions import EcoTraceConfigurationError
 
 from .ram import get_ram_info, RAM_WATT_FACTORS
 from .cpu import get_cpu_info, load_tdp_database
 from .gpu import get_gpu_info
 from .hardware import HardwareMonitor
 
-# --- Energy Constants ---
 
+def _atexit_session_summaries():
+    for instance in list(EcoTrace._instances):
+        try:
+            instance._print_session_summary()
+        except Exception:
+            pass
+
+atexit.register(_atexit_session_summaries)
 
 class EcoTrace:
     """High-precision carbon tracking engine for production Python.
@@ -59,32 +68,29 @@ class EcoTrace:
         TypeError: If gpu_index is not an integer or carbon_limit is not numeric.
     """
 
-    # --- Sampling configuration ---------------------------------------------
     FULL_UTILIZATION_PERCENT = 100.0
     MONITOR_INTERVAL_S = 0.05  # 50 ms
-    SAMPLE_BUFFER_SIZE = 10000  # Increased for longer sessions (8+ mins at 50ms)
+    SAMPLE_BUFFER_SIZE = 10000  # 8+ mins at 50ms buffer
     MONITOR_JOIN_TIMEOUT_S = 1.0
     BASELINE_MEASUREMENT_MS = 100  # 100ms idle baseline measurement
 
-    # --- Unit conversion constants ------------------------------------------
+    _instances = weakref.WeakSet()
+
     SECONDS_PER_HOUR = 3600
     WATTS_PER_KILOWATT = 1000
 
     def __init__(self, region_code="GLOBAL", carbon_limit=None, gpu_index=0,
                  api_key=None, grid_api_key=None, check_updates=True, quiet=False,
-                 on_budget_exceeded=None, session_summary=True):
-        # --- Auto-Update Check (v6.0) ----------------------------------------
-        # Runs FIRST so the user sees the update prompt before initialization.
-        # Completely fail-safe — errors are silently swallowed.
+                 on_budget_exceeded=None, session_summary=True, run_label=None):
+        # Fail-safe auto-update check
         if check_updates:
             try:
                 from .updater import check_for_updates
                 from . import __version__
                 check_for_updates(__version__)
             except Exception:
-                pass  # Update check must never block initialization
+                pass
 
-        # --- Input validation -----------------------------------------------
         if not isinstance(gpu_index, int) or gpu_index < 0:
             logger.warning(f"Invalid gpu_index={gpu_index!r}, defaulting to 0.")
             gpu_index = 0
@@ -96,30 +102,42 @@ class EcoTrace:
 
         self.carbon_limit = carbon_limit
         self.total_carbon = 0.0
+        self.total_energy_kwh = 0.0
         self.gpu_index = gpu_index
         self.api_key = api_key or os.environ.get("GEMINI_API_KEY")
         self.grid_api_key = grid_api_key or os.environ.get("ECOTRACE_GRID_API_KEY")
         self.quiet = quiet
 
-        # --- Carbon Budget Enforcement (v1.0) --------------------------------
-        # The library produces data AND enforces rules. Budget alerts and
-        # callbacks are the library's responsibility, not the IDE's.
+        self._run_id = uuid.uuid4().hex[:12]
+        self._run_label = run_label or ""
+
         self._on_budget_exceeded = on_budget_exceeded
-        self._budget_warning_fired = False   # 80% threshold — fires once
-        self._budget_exceeded_fired = False  # 100% threshold — fires once
-        self._tracked_functions_count = 0    # Total tracked calls for session summary
-        self._exporters = []                 # External telemetry exporters (e.g. OTEL)
+        self._budget_warning_fired = False   # 80% threshold
+        self._budget_exceeded_fired = False  # 100% threshold
+        self._tracked_functions_count = 0
+        self._exporters = []
         self._exporter_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="EcoTrace-Exporter")
+
+        cli_cfg = load_cli_config()
+        cloud_key = api_key if (isinstance(api_key, str) and api_key.startswith("eco_usr_")) else (
+            os.environ.get("ECOTRACE_CLOUD_KEY") or cli_cfg.get("api_key")
+        )
+        self.cloud_key = cloud_key
+        if self.cloud_key and isinstance(self.cloud_key, str) and self.cloud_key.startswith("eco_usr_"):
+            try:
+                from .exporters.cloud import CloudExporter
+                cloud_exp = CloudExporter(api_key=self.cloud_key, endpoint=cli_cfg.get("endpoint"))
+                self.add_exporter(cloud_exp)
+            except Exception as e:
+                logger.debug(f"Auto CloudExporter registration failed: {e}")
 
         self.base_dir = os.path.dirname(os.path.abspath(__file__))
         self.json_path = os.path.join(self.base_dir, "constants.json")
-        self.csv_path = os.path.join(self.base_dir, "cpu_spec.csv", "boaviztapi", "data", "crowdsourcing", "cpu_specs.csv")
+        self.csv_path = os.path.join(self.base_dir, "cpu_data.csv")
 
-        # Load data sources before validating region_code
         self._constants_data = load_constants(self.json_path)
         self.tdp_db = load_tdp_database(self.csv_path)
-        # --- Region Selection & Auto-Detection (v6.0) ------------------------
-        # If default region "GLOBAL" is present, attempt IP-based auto-detection first.
+
         final_region = region_code
         if region_code == "GLOBAL":
             detected = identify_user_region()
@@ -131,12 +149,9 @@ class EcoTrace:
 
         self.region_code = validate_region_code(final_region, self._constants_data)
 
-        # --- Live Grid API Integration (v6.0) --------------------------------
-        # Attempts to fetch real-time carbon intensity from Electricity Maps.
-        # Falls back to static constants.json data if API is unavailable.
-        self._grid_cache_timestamp = 0.0  # Epoch time of last successful fetch
-        self._grid_cached_intensity = None  # Cached live value
-        self._intensity_source = "static"  # Tracks data source for banner
+        self._grid_cache_timestamp = 0.0
+        self._grid_cached_intensity = None
+        self._intensity_source = "static"
 
         self.carbon_intensity = self._resolve_intensity_with_live_fallback()
 
@@ -146,71 +161,74 @@ class EcoTrace:
         self.ram_info = get_ram_info()
         self.hardware = HardwareMonitor()
 
-        # --- Monitoring state -----------------------------------------------
         self._carbon_lock = threading.Lock()
         self._gpu_monitor_active = False
         self._gpu_monitor_thread = None
         self._gpu_samples = deque(maxlen=self.SAMPLE_BUFFER_SIZE)
         self._gpu_sample_lock = threading.Lock()
-        self._gpu_monitor_samples = []
         self._cpu_monitor_active = False
         self._cpu_monitor_thread = None
         self._cpu_samples = deque(maxlen=self.SAMPLE_BUFFER_SIZE)
         self._cpu_sample_lock = threading.Lock()
-        self._cpu_monitor_ref_count = 0  # Support for nested monitoring
+        self._cpu_monitor_ref_count = 0
         self._gpu_monitor_ref_count = 0
-        # --- High-Resolution Monitoring State ---
-        # 50ms (0.05) is the engineering sweet spot. Higher frequency hits CPU
-        # overhead; lower frequency (like 15s) misses bursty micro-code.
+
+        # 50ms (0.05s) optimal frequency balancing precision and low CPU overhead
         self._monitor_interval = self.MONITOR_INTERVAL_S
         self._current_process = psutil.Process()
+        self._paused = False
+        self._paused_at = None
+        self._total_paused_duration = 0.0
 
-        # --- Initialization Sequence (v0.7.0) -------------------------------
         if not self.quiet:
-            # Metadata for emission intensity resolution
             intensity_metadata = f"{self.carbon_intensity} gCO2/kWh"
             source_label = "LIVE" if self._intensity_source == "live" else "STATIC"
             
             logger.info(f"[INFO] EcoTrace instrumentation session initialized ({source_label}).")
             logger.info("-" * 53)
+            logger.info(f"Run ID        : {self._run_id}" + (f" [{self._run_label}]" if self._run_label else ""))
             logger.info(f"Region        : {self.region_code} ({intensity_metadata})")
-            logger.info(f"Hardware Logic: {self.cpu_info['brand']}")
-            logger.info(f"Specifications: {self.cpu_info['cores']} Cores | {self.cpu_info['tdp']}W TDP")
+            cpu_brand = self.cpu_info.get('brand', 'Unknown') if isinstance(self.cpu_info, dict) else 'Unknown'
+            cpu_cores = self.cpu_info.get('cores', 1) if isinstance(self.cpu_info, dict) else 1
+            cpu_tdp = self.cpu_info.get('tdp', 65.0) if isinstance(self.cpu_info, dict) else 65.0
+            logger.info(f"Hardware Logic: {cpu_brand}")
+            logger.info(f"Specifications: {cpu_cores} Cores | {cpu_tdp}W TDP")
             
             if self.hardware.rapl_available:
                 logger.info("Energy Sensor : RAPL (Exact Hardware Mode Enabled)")
+            elif self.hardware.apple_silicon_available:
+                logger.info("Energy Sensor : Apple Silicon (powermetrics)")
             else:
-                logger.info("Energy Sensor : Boavizta Advanced Estimation")
+                logger.info("Energy Sensor : Prediction Mode (Boavizta Advanced Estimation, ~15-20% error margin)")
                 import platform
                 if platform.system() == "Linux":
                     logger.warning("RAPL access denied! Run with 'sudo' for 0% deviation exact CPU profiling.")
+                elif platform.system() == "Darwin":
+                    logger.warning("Apple Silicon powermetrics access denied! Run with 'sudo' to allow exact energy profiling (0% deviation).")
                 
-            if self.ram_info:
-                logger.info(f"Memory Config : {self.ram_info['total_gb']:.1f} GB {self.ram_info['type']}")
+            if self.ram_info and isinstance(self.ram_info, dict):
+                ram_gb = self.ram_info.get('total_gb', 0.0)
+                ram_type_str = self.ram_info.get('type', 'DDR4')
+                logger.info(f"Memory Config : {ram_gb:.1f} GB {ram_type_str}")
                 
-            if self.gpu_info:
-                logger.info(f"GPU Accelerator: {self.gpu_info['brand']} ({self.gpu_info['tdp']}W TDP)")
+            if self.gpu_info and isinstance(self.gpu_info, dict):
+                gpu_brand_str = self.gpu_info.get('brand', 'Unknown')
+                gpu_tdp_val = self.gpu_info.get('tdp', 0.0)
+                logger.info(f"GPU Accelerator: {gpu_brand_str} ({gpu_tdp_val}W TDP)")
             
             logger.info("-" * 53)
             logger.info("[INFO] Instrumentation sequence finalized.\n")
 
-        # --- Differential Tracking — Idle Baseline (v1.0) --------------------
-        # Measures ambient CPU activity so we can subtract OS background noise
-        # from every subsequent measurement. The library's job: report only
-        # the energy YOUR code consumed, not system updates or antivirus.
+        # Baseline measurement to subtract background OS noise from subsequent metrics
         self._idle_baseline_pct = self._measure_idle_baseline()
 
-        # --- Session Lifecycle — atexit Hook (v1.0) --------------------------
-        # Automatically prints a session summary when the process exits.
-        # The library owns the data; it prints the summary itself.
         self._session_start_time = time.perf_counter()
         self._session_summary_enabled = session_summary and not quiet
         if self._session_summary_enabled:
-            import atexit
-            atexit.register(self._print_session_summary)
+            EcoTrace._instances.add(self)
 
     # ========================================================================
-    # Live Grid API — Intensity Resolution (v6.0)
+    # Live Grid API — Intensity Resolution 
     # ========================================================================
 
     def _resolve_intensity_with_live_fallback(self):
@@ -259,10 +277,6 @@ class EcoTrace:
         self._intensity_source = "static"
         return resolve_carbon_intensity(self.region_code, self._constants_data)
 
-    # ========================================================================
-    # Carbon calculation helpers
-    # ========================================================================
-
     def _measure_idle_baseline(self):
         """Captures short baseline measurement for differential carbon tracking.
 
@@ -276,9 +290,6 @@ class EcoTrace:
         baseline_start = time.perf_counter()
         baseline_samples = []
 
-        # --- Ambient noise sampling ----
-        # Short burst of readings before any user code runs.
-        # Core-normalized so it matches _get_avg_cpu_in_range output.
         while (time.perf_counter() - baseline_start) * 1000 < self.BASELINE_MEASUREMENT_MS:
             try:
                 cpu_usage = self._current_process.cpu_percent()
@@ -307,22 +318,19 @@ class EcoTrace:
         Returns:
             float: Estimated carbon emissions in gCO2.
         """
-        # CPU utilization is already properly core-normalized by _get_avg_cpu_in_range
         normalized_utilization = min(max(utilization_pct, 0.0), 100.0)
         
         # Power calculation (Exact vs Estimated)
         if energy_delta_j is not None:
-            # EXACT MODE: Hardware sensors isolate process footprint via utilization scaling
             main_power_wh = (energy_delta_j / 3600.0) * (normalized_utilization / 100.0)
         else:
-            # ESTIMATION MODE: Non-linear Boavizta modeling for CPU, standard linear for GPU
             if not is_gpu and tdp == self.cpu_info.get('tdp'):
                 power_w = self.hardware.estimate_cpu_power_w(tdp, normalized_utilization)
             else:
                 power_w = tdp * (normalized_utilization / 100.0)
             main_power_wh = power_w * duration_s / self.SECONDS_PER_HOUR
         
-        # RAM energy calculation - Recursive Process Tree (RSS) for accuracy
+        # RAM energy calculation - Process Tree (RSS)
         try:
             total_rss = self._current_process.memory_info().rss
             for child in self._current_process.children(recursive=True):
@@ -334,12 +342,18 @@ class EcoTrace:
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             ram_usage_gb = 0.0
             
-        ram_watt_factor = RAM_WATT_FACTORS.get(self.ram_info['type'], RAM_WATT_FACTORS['DDR4'])
+        ram_type = 'DDR4'
+        if self.ram_info and isinstance(self.ram_info, dict):
+            raw_ram_type = self.ram_info.get('type')
+            if raw_ram_type and isinstance(raw_ram_type, str):
+                ram_type = raw_ram_type.upper()
+        default_ram_watt = RAM_WATT_FACTORS.get('DDR4', 0.375)
+        ram_watt_factor = RAM_WATT_FACTORS.get(ram_type, default_ram_watt)
+        if ram_watt_factor is None:
+            ram_watt_factor = default_ram_watt
         ram_power_wh = (ram_watt_factor * ram_usage_gb) * duration_s / self.SECONDS_PER_HOUR
         
-        # Total energy consumption
         total_power_wh = main_power_wh + ram_power_wh
-        
         return (total_power_wh / self.WATTS_PER_KILOWATT) * self.carbon_intensity
 
     def _accumulate_carbon(self, carbon_emitted, func_name, duration, avg_cpu=None, file_path=None, line_number=None):
@@ -358,28 +372,54 @@ class EcoTrace:
             line_number: Line number where the function is defined.
         """
         with self._carbon_lock:
+            if self._paused:
+                return
             self.total_carbon += carbon_emitted
+            if self.carbon_intensity and self.carbon_intensity > 0:
+                self.total_energy_kwh += (carbon_emitted / self.carbon_intensity)
             self._tracked_functions_count += 1
             self._log_to_csv(func_name, duration, carbon_emitted, avg_cpu, file_path, line_number)
 
-            # --- Emit to registered telemetry exporters ----------------------
+            # Dispatch metrics to registered exporters
             if self._exporters:
-                def _dispatch_exporters():
-                    for exporter in self._exporters:
-                        try:
-                            exporter.export(
-                                carbon_emitted=carbon_emitted,
-                                func_name=func_name,
-                                duration=duration,
-                                region=self.region_code
-                            )
-                        except Exception as e:
-                            logger.debug(f"EcoTrace Exporter error: {e}")
-                self._exporter_pool.submit(_dispatch_exporters)
+                exporters = list(self._exporters)
 
-            # --- Carbon Budget Enforcement (v1.0) ----------------------------
-            # The library enforces its own rules. If a limit was set, we check
-            # it here — not in the IDE, not in middleware, right at the source.
+                def _dispatch_exporters(exporters=exporters):
+                    has_com = False
+                    if sys.platform == "win32":
+                        try:
+                            import ctypes
+                            ctypes.windll.ole32.CoInitialize(None)
+                            has_com = True
+                        except Exception:
+                            pass
+                    try:
+                        for exporter in exporters:
+                            try:
+                                exporter.export(
+                                    carbon_emitted=carbon_emitted,
+                                    func_name=func_name,
+                                    duration=duration,
+                                    region=self.region_code,
+                                    run_id=self._run_id,
+                                    run_label=self._run_label
+                                )
+                            except Exception as e:
+                                logger.debug(f"EcoTrace Exporter error: {e}")
+                    finally:
+                        if has_com:
+                            try:
+                                import ctypes
+                                ctypes.windll.ole32.CoUninitialize()
+                            except Exception:
+                                pass
+
+                try:
+                    self._exporter_pool.submit(_dispatch_exporters)
+                except Exception as e:
+                    logger.debug(f"EcoTrace Exporter pool unavailable, falling back to synchronous dispatch: {e}")
+                    _dispatch_exporters()
+
             self._enforce_carbon_budget(func_name)
 
     def add_exporter(self, exporter):
@@ -407,7 +447,7 @@ class EcoTrace:
         if self.carbon_limit is None:
             return
 
-        # --- Tier 1: 80% Early Warning (fires once) -------------------------
+        # 80% early warning threshold
         if not self._budget_warning_fired and self.total_carbon >= self.carbon_limit * 0.8:
             self._budget_warning_fired = True
             remaining = self.carbon_limit - self.total_carbon
@@ -416,16 +456,13 @@ class EcoTrace:
                 f"{self.carbon_limit:.6f} gCO2 (remaining: {remaining:.6f} gCO2)"
             )
 
-        # --- Tier 2: Budget Exceeded (fires once + callback) -----------------
+        # 100% budget exceeded threshold
         if not self._budget_exceeded_fired and self.total_carbon >= self.carbon_limit:
             self._budget_exceeded_fired = True
             logger.warning(
                 f"CARBON BUDGET EXCEEDED after '{func_name}': "
                 f"{self.total_carbon:.6f} gCO2 (limit: {self.carbon_limit:.6f} gCO2)"
             )
-            # --- Callback: The library notifies, the consumer decides ---------
-            # on_budget_exceeded is an optional hook for custom enforcement.
-            # The library fires it; the user decides what to do (log, alert, abort).
             if self._on_budget_exceeded:
                 try:
                     self._on_budget_exceeded(self.total_carbon, self.carbon_limit)
@@ -446,53 +483,126 @@ class EcoTrace:
             return None
         return max(0.0, self.carbon_limit - self.total_carbon)
 
+    def pause(self):
+        """Temporarily pauses carbon tracking for the session."""
+        with self._carbon_lock:
+            if not self._paused:
+                self._paused = True
+                self._paused_at = time.perf_counter()
+                logger.info("[EcoTrace] Instrumentation session paused.")
+
+    def resume(self):
+        """Resumes carbon tracking for the session."""
+        with self._carbon_lock:
+            if self._paused:
+                self._paused = False
+                if self._paused_at is not None:
+                    self._total_paused_duration += time.perf_counter() - self._paused_at
+                    self._paused_at = None
+                logger.info("[EcoTrace] Instrumentation session resumed.")
+
+    def get_summary(self) -> dict:
+        """Returns the current session metrics as a structured dictionary.
+
+        Provides programmatic access to all session data — suitable for use
+        in notebooks, dashboards, custom reporting pipelines, and test assertions.
+        Can be called at any point during or after a session.
+
+        Returns:
+            dict: Session summary with keys:
+                - ``run_id``: Short unique ID for this session.
+                - ``run_label``: Optional human-readable label.
+                - ``duration_s``: Elapsed session time in seconds.
+                - ``functions_tracked``: Number of tracked function calls.
+                - ``total_carbon_gco2``: Cumulative carbon in gCO2.
+                - ``region``: ISO region code.
+                - ``carbon_intensity``: gCO2/kWh intensity value.
+                - ``intensity_source``: ``'live'`` or ``'static'``.
+                - ``budget``: Budget status dict (``None`` if no limit set).
+                - ``equivalence``: Human-readable carbon comparison string.
+                - ``hardware``: CPU/GPU/energy sensor metadata dict.
+        """
+        session_duration = time.perf_counter() - self._session_start_time
+        current_pause = 0.0
+        if self._paused and self._paused_at is not None:
+            current_pause = time.perf_counter() - self._paused_at
+        active_duration = max(0.0, session_duration - self._total_paused_duration - current_pause)
+
+        # Determine energy sensor label
+        if self.hardware.rapl_available:
+            sensor = "RAPL (Exact Hardware)"
+        elif self.hardware.apple_silicon_available:
+            sensor = "Apple Silicon (powermetrics)"
+        else:
+            sensor = "Prediction Mode (Boavizta Estimation, ~15-20% error margin)"
+
+        budget_info = None
+        if self.carbon_limit is not None:
+            remaining = self.remaining_budget
+            used_pct = (self.total_carbon / self.carbon_limit * 100) if self.carbon_limit else 0.0
+            budget_info = {
+                "limit_gco2": self.carbon_limit,
+                "remaining_gco2": remaining,
+                "used_pct": round(used_pct, 2),
+                "status": "EXCEEDED" if remaining == 0 else "OK",
+            }
+
+        return {
+            "run_id": self._run_id,
+            "run_label": self._run_label,
+            "duration_s": round(active_duration, 4),
+            "functions_tracked": self._tracked_functions_count,
+            "total_carbon_gco2": self.total_carbon,
+            "region": self.region_code,
+            "carbon_intensity": self.carbon_intensity,
+            "intensity_source": self._intensity_source,
+            "budget": budget_info,
+            "equivalence": self.equivalence(self.total_carbon),
+            "hardware": {
+                "cpu": self.cpu_info.get("brand", "Unknown"),
+                "cores": self.cpu_info.get("cores", 0),
+                "tdp_w": self.cpu_info.get("tdp", 0),
+                "gpu": self.gpu_info["brand"] if self.gpu_info else None,
+                "energy_sensor": sensor,
+            },
+        }
+
     def _print_session_summary(self):
         """Prints a summary table when the process exits via atexit.
 
         Registered in __init__ when session_summary=True and quiet=False.
-        This is a library-side responsibility: the engine knows the data,
-        so the engine prints the summary. IDE should not duplicate this.
+        Delegates to get_summary() to avoid duplicated logic.
         """
         try:
             # Flush exporter pool before exit
             self._exporter_pool.shutdown(wait=True)
-            
-            session_duration = time.perf_counter() - self._session_start_time
+
             if self._tracked_functions_count == 0:
                 return  # No measurements taken, skip summary
+
+            s = self.get_summary()
 
             print()
             print("=" * 55)
             print("  EcoTrace — Session Summary")
             print("=" * 55)
-            print(f"  Duration       : {session_duration:.2f}s")
-            print(f"  Functions      : {self._tracked_functions_count} tracked")
-            print(f"  Total Carbon   : {self.total_carbon:.8f} gCO2")
-            print(f"  Region         : {self.region_code} ({self.carbon_intensity} gCO2/kWh)")
+            print(f"  Run ID         : {s['run_id']}" + (f" [{s['run_label']}]" if s['run_label'] else ""))
+            print(f"  Duration       : {s['duration_s']:.2f}s")
+            print(f"  Functions      : {s['functions_tracked']} tracked")
+            print(f"  Total Carbon   : {s['total_carbon_gco2']:.8f} gCO2")
+            print(f"  Region         : {s['region']} ({s['carbon_intensity']} gCO2/kWh)")
 
             # --- Carbon Budget Status ----------------------------------------
-            if self.carbon_limit is not None:
-                remaining = self.remaining_budget
-                used_pct = (self.total_carbon / self.carbon_limit) * 100
-                status = "EXCEEDED" if remaining == 0 else "OK"
-                print(f"  Budget         : {self.total_carbon:.6f} / {self.carbon_limit:.6f} gCO2 ({used_pct:.1f}%) [{status}]")
+            if s["budget"] is not None:
+                b = s["budget"]
+                print(f"  Budget         : {s['total_carbon_gco2']:.6f} / {b['limit_gco2']:.6f} gCO2 ({b['used_pct']:.1f}%) [{b['status']}]")
 
-            # --- Carbon Equivalences (v1.0) ----------------------------------
-            # Makes abstract gCO2 numbers tangible for humans.
-            # Sources: IEA, EPA, peer-reviewed LCA studies.
-            equiv = self.equivalence(self.total_carbon)
-            if equiv:
-                print(f"  Equivalent     : {equiv}")
+            if s["equivalence"]:
+                print(f"  Equivalent     : {s['equivalence']}")
 
             print("=" * 55)
         except Exception:
             pass  # Session summary must never crash the application
-
-    # ========================================================================
-    # Carbon Equivalences (v1.0)
-    # ========================================================================
-    # The library converts abstract gCO2 into human-readable comparisons.
-    # Data sources: IEA 2024, EPA greenhouse gas equivalencies, published LCA.
 
     def equivalence(self, gco2):
         """Converts a gCO2 value into a human-readable real-world comparison.
@@ -511,13 +621,6 @@ class EcoTrace:
         if gco2 <= 0:
             return ""
 
-        # --- Equivalence factors (per 1 gCO2) --------------------------------
-        # LED bulb (10W): ~5.2 gCO2/hour → 1 gCO2 ≈ 11.5 min
-        # Smartphone charge: ~8.22 gCO2 per full charge
-        # Car driving: ~121 gCO2/km (EU avg petrol)
-        # Google search: ~0.2 gCO2 per search
-        # Netflix streaming: ~36 gCO2 per hour
-
         if gco2 < 0.01:
             searches = gco2 / 0.2
             return f"{searches:.2f} Google searches"
@@ -534,10 +637,6 @@ class EcoTrace:
             km = gco2 / 121.0
             return f"{km:.2f} km of car driving"
 
-    # ========================================================================
-    # Monitoring infrastructure
-    # ========================================================================
-
     def _cpu_monitor_worker(self):
         """Background thread that continuously samples process-scoped CPU usage.
 
@@ -545,56 +644,66 @@ class EcoTrace:
         storing ``(timestamp, cpu_percent)`` tuples in a thread-safe deque.
         Exits gracefully if the process is no longer accessible.
         """
-        # self._current_process.cpu_percent()  # Priming is already handled in __init__ baseline
-        child_cache = {}  # pid -> psutil.Process object
-        next_sample_time = time.perf_counter()
-        while self._cpu_monitor_active:
+        has_com = False
+        if sys.platform == "win32":
             try:
-                # 1. Start with parent process usage
-                total_usage = self._current_process.cpu_percent()
-                
-                # 2. Get current children
+                import ctypes
+                ctypes.windll.ole32.CoInitialize(None)
+                has_com = True
+            except Exception:
+                pass
+
+        try:
+            child_cache = {}
+            next_sample_time = time.perf_counter()
+            while self._cpu_monitor_active:
                 try:
-                    current_children = self._current_process.children(recursive=True)
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    current_children = []
-                
-                # 3. Update cache and sum usage
-                active_pids = set()
-                for child in current_children:
-                    pid = child.pid
-                    active_pids.add(pid)
-                    if pid not in child_cache:
-                        try:
-                            child.cpu_percent()
-                            child_cache[pid] = child
-                        except (psutil.NoSuchProcess, psutil.AccessDenied):
-                            continue
-                    else:
-                        try:
-                            total_usage += child_cache[pid].cpu_percent()
-                        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    total_usage = self._current_process.cpu_percent()
+                    
+                    try:
+                        current_children = self._current_process.children(recursive=True)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        current_children = []
+                    
+                    active_pids = set()
+                    for child in current_children:
+                        pid = child.pid
+                        active_pids.add(pid)
+                        if pid not in child_cache:
+                            try:
+                                child.cpu_percent()
+                                child_cache[pid] = child
+                            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                                continue
+                        else:
+                            try:
+                                total_usage += child_cache[pid].cpu_percent()
+                            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                                del child_cache[pid]
+                    
+                    for pid in list(child_cache.keys()):
+                        if pid not in active_pids:
                             del child_cache[pid]
-                
-                # 4. Cleanup dead processes
-                for pid in list(child_cache.keys()):
-                    if pid not in active_pids:
-                        del child_cache[pid]
-                
-                timestamp = time.perf_counter()
-                with self._cpu_sample_lock:
-                    self._cpu_samples.append((timestamp, total_usage))
-                
-                # Tight timing control: account for computation duration
-                next_sample_time += self._monitor_interval
-                sleep_duration = next_sample_time - time.perf_counter()
-                if sleep_duration > 0:
-                    time.sleep(sleep_duration)
-                else:
-                    # Compensation for heavy loop: don't sleep, but catch up next time
-                    next_sample_time = time.perf_counter()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                break
+                    
+                    timestamp = time.perf_counter()
+                    with self._cpu_sample_lock:
+                        self._cpu_samples.append((timestamp, total_usage))
+                    
+                    next_sample_time += self._monitor_interval
+                    sleep_duration = next_sample_time - time.perf_counter()
+                    if sleep_duration > 0:
+                        time.sleep(sleep_duration)
+                    else:
+                        next_sample_time = time.perf_counter()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    break
+        finally:
+            if has_com:
+                try:
+                    import ctypes
+                    ctypes.windll.ole32.CoUninitialize()
+                except Exception:
+                    pass
 
     def _gpu_monitor_worker(self):
         """Background thread that continuously samples GPU utilization.
@@ -607,7 +716,7 @@ class EcoTrace:
             return
 
         try:
-            import nvidia_ml_py as pynvml  # type: ignore
+            import pynvml  # type: ignore
         except ImportError:
             return
 
@@ -691,15 +800,25 @@ class EcoTrace:
             if not relevant_samples:
                 return self.FULL_UTILIZATION_PERCENT
 
-            # Smart Core Normalization: Divide by logical cores
             raw_avg = sum(relevant_samples) / len(relevant_samples)
             core_count = psutil.cpu_count(logical=True) or 1
             normalized = raw_avg / core_count
 
-            # --- Differential Tracking (v1.0) --------------------------------
-            # Subtract the idle baseline measured at init time.
-            # Floor at 0 to avoid negative utilization from measurement jitter.
             return max(0.0, normalized - self._idle_baseline_pct)
+
+    def _get_source_location(self, func):
+        """Returns the source file path and line number for a callable.
+
+        Works for wrapped, decorated, and async functions by unwrapping the
+        original implementation before querying inspect.
+        """
+        try:
+            target = inspect.unwrap(func)
+            file_path = os.path.abspath(inspect.getfile(target))
+            line_number = inspect.getsourcelines(target)[1]
+            return file_path, line_number
+        except Exception:
+            return None, None
 
     def _get_avg_gpu_in_range(self, start_time, end_time):
         """Computes mean GPU utilization and power from samples within a time window.
@@ -713,7 +832,6 @@ class EcoTrace:
             Returns (FULL_UTILIZATION_PERCENT, None) if no samples were captured.
         """
         with self._gpu_sample_lock:
-            # Check length of sample to support backward compatibility if deque still has old (ts, util) items
             relevant_samples = []
             for item in self._gpu_samples:
                 if len(item) == 3:
@@ -754,10 +872,6 @@ class EcoTrace:
         finally:
             self._stop_gpu_monitor()
 
-    # ========================================================================
-    # Logging
-    # ========================================================================
-
     def _log_to_csv(self, func_name, duration, carbon, avg_cpu=None, file_path=None, line_number=None):
         """Appends a single measurement row to the CSV audit log.
 
@@ -772,30 +886,28 @@ class EcoTrace:
             line_number: Source line number.
         """
         try:
-            file_exists = os.path.isfile("ecotrace_log.csv")
+            file_exists = os.path.isfile("ecotrace_log.csv") and os.path.getsize("ecotrace_log.csv") > 0
             with open("ecotrace_log.csv", "a", newline="", encoding="utf-8") as f:
                 writer = csv.writer(f)
                 if not file_exists:
-                    writer.writerow(["Date", "Function", "Duration(s)", "Carbon(gCO2)", "Region", "AvgCPU(%)", "FilePath", "Line"])
+                    writer.writerow(["Date", "Function", "Duration(s)", "Carbon(gCO2)",
+                                     "Region", "AvgCPU(%)", "FilePath", "Line",
+                                     "RunID", "RunLabel"])
                 avg_cpu_str = f"{avg_cpu:.2f}" if avg_cpu is not None else "N/A"
                 writer.writerow([
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"), 
-                    func_name, 
-                    f"{duration:.4f}", 
-                    f"{carbon:.8f}", 
-                    self.region_code, 
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    func_name,
+                    f"{duration:.4f}",
+                    f"{carbon:.8f}",
+                    self.region_code,
                     avg_cpu_str,
                     file_path or "N/A",
-                    line_number or "N/A"
+                    line_number or "N/A",
+                    self._run_id,
+                    self._run_label,
                 ])
         except Exception as e:
-            # We must never crash the user's application solely because logging failed.
-            # Usually occurs due to file contention (locks) during high-frequency execution.
             logger.warning(f"EcoTrace CSV logging failed: {e}")
-
-    # ========================================================================
-    # Public measurement API
-    # ========================================================================
 
     def track(self, func):
         """Decorator that measures carbon emissions for any function call.
@@ -812,12 +924,14 @@ class EcoTrace:
         if inspect.iscoroutinefunction(func):
             @functools.wraps(func)
             async def async_wrapper(*args, **kwargs):
-                return (await self.measure_async(func, *args, **kwargs))["result"]
+                res = await self.measure_async(func, *args, **kwargs)
+                return res["result"] if isinstance(res, dict) else res
             return async_wrapper
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
-            return self.measure(func, *args, **kwargs)["result"]
+            res = self.measure(func, *args, **kwargs)
+            return res["result"] if isinstance(res, dict) else res
 
         return wrapper
 
@@ -841,38 +955,35 @@ class EcoTrace:
                 logger.warning(f"No GPU detected, executing '{func.__name__}' without measurement.")
                 return func(*args, **kwargs)
 
-            # --- VS Code IDE Integration ---
-            # We capture the absolute source location to enable 'Hotspot' markers.
-            # This allows developers to see emissions data directly in their editor gutter.
             try:
-                # Capture the original location of the tracked function
                 file_path = os.path.abspath(inspect.getfile(func))
                 line_number = inspect.getsourcelines(func)[1]
             except Exception:
-                # Fallback: Capturing location must not interrupt the measurement lifecycle
                 file_path, line_number = None, None
 
             start_time = time.perf_counter()
             try:
-                with self.gpu_monitor():
-                    result = func(*args, **kwargs)
+                with self.cpu_monitor():
+                    with self.gpu_monitor():
+                        result = func(*args, **kwargs)
                 return result
             finally:
                 end_time = time.perf_counter()
                 try:
                     duration = end_time - start_time
-                    avg_gpu_util, avg_gpu_pwr = self._get_avg_gpu_in_range(start_time, end_time)
+                    avg_cpu = self._get_avg_cpu_in_range(start_time, end_time)
+                    cpu_carbon = self._compute_carbon(self.cpu_info['tdp'], avg_cpu, duration)
                     
+                    avg_gpu_util, avg_gpu_pwr = self._get_avg_gpu_in_range(start_time, end_time)
                     if avg_gpu_pwr is not None:
-                        # EXACT GPU MODE (NVML hardware reading)
                         gpu_energy_wh = (avg_gpu_pwr * duration) / self.SECONDS_PER_HOUR
-                        carbon_emitted = (gpu_energy_wh / self.WATTS_PER_KILOWATT) * self.carbon_intensity
+                        gpu_carbon = (gpu_energy_wh / self.WATTS_PER_KILOWATT) * self.carbon_intensity
                     else:
-                        # ESTIMATION MODE (Fallback for unsupported GPUs)
-                        carbon_emitted = self._compute_carbon(self.gpu_info['tdp'], avg_gpu_util, duration, is_gpu=True)
+                        gpu_carbon = self._compute_carbon((self.gpu_info or {}).get('tdp', 100.0), avg_gpu_util, duration, is_gpu=True)
 
-                    self._accumulate_carbon(carbon_emitted, func.__name__, duration, file_path=file_path, line_number=line_number)
-                    logger.info(f"GPU Carbon Emissions: {carbon_emitted:.8f} gCO2")
+                    carbon_emitted = cpu_carbon + gpu_carbon
+                    self._accumulate_carbon(carbon_emitted, func.__name__, duration, avg_cpu=avg_cpu, file_path=file_path, line_number=line_number)
+                    logger.info(f"GPU/CPU Carbon Emissions: {carbon_emitted:.8f} gCO2")
                     logger.info(f"Duration     : {duration:.4f} sec")
                     logger.info(f"GPU Usage    : {avg_gpu_util:.1f}%")
                     logger.info(f"CO2          : {carbon_emitted:.8f} gCO2")
@@ -898,6 +1009,7 @@ class EcoTrace:
         start_time = time.perf_counter()
         result_data = None
         func_success = False
+        energy_start = None
 
         try:
             energy_start = self.hardware.get_cpu_energy_j()
@@ -919,12 +1031,8 @@ class EcoTrace:
                 with self._cpu_sample_lock:
                     measurement_samples = list(self._cpu_samples)
 
-                # Capture location info
-                try:
-                    file_path = os.path.abspath(inspect.getfile(func))
-                    line_number = inspect.getsourcelines(func)[1]
-                except Exception:
-                    file_path, line_number = None, None
+                # Capture location info robustly for decorated and async functions
+                file_path, line_number = self._get_source_location(func)
 
                 energy_delta_j = None
                 if energy_start is not None and energy_end is not None:
@@ -953,7 +1061,6 @@ class EcoTrace:
                         "cpu_samples": [],
                         "result": result_data
                     }
-                raise  # Re-raise the original exception if function failed
 
     async def measure_async(self, func, *args, **kwargs):
         """Executes an async function and measures its CPU carbon emissions.
@@ -978,6 +1085,7 @@ class EcoTrace:
         start_time = time.perf_counter()
         result_data = None
         func_success = False
+        energy_start = None
 
         try:
             energy_start = self.hardware.get_cpu_energy_j()
@@ -1006,8 +1114,11 @@ class EcoTrace:
                 if energy_start is not None and energy_end is not None:
                     energy_delta_j = max(0.0, energy_end - energy_start)
 
+                # Capture location info robustly for decorated and async functions
+                file_path, line_number = self._get_source_location(func)
+
                 carbon_emitted = self._compute_carbon(self.cpu_info['tdp'], avg_cpu, duration, energy_delta_j=energy_delta_j)
-                self._accumulate_carbon(carbon_emitted, func.__name__, duration, avg_cpu)
+                self._accumulate_carbon(carbon_emitted, func.__name__, duration, avg_cpu, file_path=file_path, line_number=line_number)
 
                 if func_success:
                     return {
@@ -1029,7 +1140,6 @@ class EcoTrace:
                         "cpu_samples": [],
                         "result": result_data
                     }
-                raise
 
     def compare(self, func1, func2):
         """Runs two functions sequentially and compares their carbon footprints.
@@ -1044,9 +1154,10 @@ class EcoTrace:
         """
         result1 = self.measure(func1)
         result2 = self.measure(func2)
-        logger.info(f"Comparison Results:")
-        logger.info(f"Function 1: {result1['func_name']} - Duration: {result1['duration']:.4f} sec - CO2: {result1['carbon']:.8f} gCO2")
-        logger.info(f"Function 2: {result2['func_name']} - Duration: {result2['duration']:.4f} sec - CO2: {result2['carbon']:.8f} gCO2")
+        if isinstance(result1, dict) and isinstance(result2, dict):
+            logger.info(f"Comparison Results:")
+            logger.info(f"Function 1: {result1['func_name']} - Duration: {result1['duration']:.4f} sec - CO2: {result1['carbon']:.8f} gCO2")
+            logger.info(f"Function 2: {result2['func_name']} - Duration: {result2['duration']:.4f} sec - CO2: {result2['carbon']:.8f} gCO2")
         return {"func1": result1, "func2": result2}
 
     # ========================================================================
@@ -1069,13 +1180,14 @@ class EcoTrace:
             with self._cpu_sample_lock:
                 final_cpu_samples = list(self._cpu_samples)
                 
-        # GPU Samples snapshot
+        # GPU Samples snapshot — normalize 3-tuples (ts, util, power) to
+        # 2-tuples (ts, util) expected by report chart functions.
         final_gpu_samples = None
         if gpu_samples is not None:
-            final_gpu_samples = list(gpu_samples)
+            final_gpu_samples = [(item[0], item[1]) for item in gpu_samples]
         elif self.gpu_info:
             with self._gpu_sample_lock:
-                final_gpu_samples = list(self._gpu_samples)
+                final_gpu_samples = [(item[0], item[1]) for item in self._gpu_samples]
 
         generate_pdf(
             filename=filename,
@@ -1087,13 +1199,6 @@ class EcoTrace:
             gpu_samples=final_gpu_samples,
             api_key=self.api_key
         )
-
-    # ========================================================================
-    # JSON Export (v0.8.0)
-    # ========================================================================
-    # Data bridge between the core engine and external consumers (VS Code
-    # extension, CI/CD pipelines, custom dashboards). Produces a structured
-    # JSON file that is far easier to parse than raw CSV.
 
     def export_json(self, filename="ecotrace_report.json", csv_path="ecotrace_log.csv"):
         """Exports session data to a structured JSON file.
@@ -1134,40 +1239,56 @@ class EcoTrace:
         import json as _json
         from . import __version__
 
-        # --- Build metadata block ---
-        # Captures the full hardware profile so the JSON is self-contained.
-        # Consumers don't need to re-detect hardware to interpret the data.
+        ram_dict = None
+        if self.ram_info and isinstance(self.ram_info, dict):
+            ram_total_gb = self.ram_info.get("total_gb")
+            ram_type_val = self.ram_info.get("type")
+            ram_dict = {
+                "total_gb": round(float(ram_total_gb if ram_total_gb is not None else 0.0), 2),
+                "type": str(ram_type_val if ram_type_val is not None else "DDR4")
+            }
+
+        gpu_dict = None
+        if self.gpu_info and isinstance(self.gpu_info, dict):
+            gpu_brand = self.gpu_info.get("brand")
+            gpu_tdp = self.gpu_info.get("tdp")
+            gpu_type = self.gpu_info.get("type")
+            gpu_dict = {
+                "brand": str(gpu_brand if gpu_brand is not None else "Unknown"),
+                "tdp_w": float(gpu_tdp if gpu_tdp is not None else 0.0),
+                "type": str(gpu_type if gpu_type is not None else "Unknown")
+            }
+
+        cpu_dict = {}
+        if self.cpu_info and isinstance(self.cpu_info, dict):
+            cpu_brand = self.cpu_info.get("brand")
+            cpu_cores = self.cpu_info.get("cores")
+            cpu_tdp = self.cpu_info.get("tdp")
+            cpu_dict = {
+                "brand": str(cpu_brand if cpu_brand is not None else "Unknown"),
+                "cores": int(cpu_cores if cpu_cores is not None else 1),
+                "tdp_w": float(cpu_tdp if cpu_tdp is not None else 65.0)
+            }
+        else:
+            cpu_dict = {
+                "brand": "Unknown",
+                "cores": 1,
+                "tdp_w": 65.0
+            }
+
         meta = {
             "version": __version__,
             "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "run_id": self._run_id,
+            "run_label": self._run_label,
             "region_code": self.region_code,
             "carbon_intensity": self.carbon_intensity,
             "intensity_source": self._intensity_source,
-            "cpu": {
-                "brand": self.cpu_info["brand"],
-                "cores": self.cpu_info["cores"],
-                "tdp_w": self.cpu_info["tdp"]
-            },
-            "ram": None,
-            "gpu": None
+            "cpu": cpu_dict,
+            "ram": ram_dict,
+            "gpu": gpu_dict
         }
 
-        if self.ram_info:
-            meta["ram"] = {
-                "total_gb": round(self.ram_info["total_gb"], 2),
-                "type": self.ram_info["type"]
-            }
-
-        if self.gpu_info:
-            meta["gpu"] = {
-                "brand": self.gpu_info["brand"],
-                "tdp_w": self.gpu_info["tdp"],
-                "type": self.gpu_info["type"]
-            }
-
-        # --- Parse CSV audit log ---
-        # Read the existing measurement history. If the CSV doesn't exist yet,
-        # we still export the metadata — an empty measurements array is valid.
         measurements = []
         total_carbon = 0.0
         total_duration = 0.0
@@ -1192,14 +1313,15 @@ class EcoTrace:
                             "region": row.get("Region", ""),
                             "avg_cpu_pct": row.get("AvgCPU(%)", "N/A"),
                             "file_path": row.get("FilePath", "N/A"),
-                            "line": row.get("Line", "N/A")
+                            "line": row.get("Line", "N/A"),
+                            "run_id": row.get("RunID", "N/A"),
+                            "run_label": row.get("RunLabel", ""),
                         }
                         measurements.append(record)
 
                         total_carbon += carbon_val
                         total_duration += duration_val
 
-                        # Aggregate per-function totals for the top emitters list
                         fname = record["function"]
                         if fname not in func_carbon_map:
                             func_carbon_map[fname] = 0.0
@@ -1208,8 +1330,6 @@ class EcoTrace:
             except Exception as e:
                 logger.warning(f"CSV read error, exporting metadata only: {e}")
 
-        # --- Build summary block ---
-        # Top 5 most carbon-heavy functions for quick overview
         top_emitters = sorted(func_carbon_map.items(), key=lambda x: x[1], reverse=True)[:5]
 
         summary = {
@@ -1223,7 +1343,6 @@ class EcoTrace:
             ]
         }
 
-        # --- Write JSON output ---
         report = {
             "meta": meta,
             "measurements": measurements,
@@ -1235,17 +1354,12 @@ class EcoTrace:
 
         logger.info(f"JSON report written: {filename} ({len(measurements)} records)")
 
-    # ========================================================================
-    # Lifecycle
-    # ========================================================================
-
     @contextmanager
     def track_block(self, block_name="custom_block"):
         """Context manager for tracking arbitrary code blocks.
 
         Usage:
             with eco.track_block("data_processing"):
-                # Your code here
                 result = expensive_operation()
         
         Args:
@@ -1255,18 +1369,18 @@ class EcoTrace:
             None: Control flow continues within the context.
         """
         start_time = time.perf_counter()
-        with self.cpu_monitor():
-            if self.gpu_info:
-                with self.gpu_monitor():
+        try:
+            with self.cpu_monitor():
+                if self.gpu_info:
+                    with self.gpu_monitor():
+                        yield
+                else:
                     yield
-            else:
-                yield
-            
+        finally:
             end_time = time.perf_counter()
             duration = end_time - start_time
             
             try:
-                # Calculate metrics
                 avg_cpu = self._get_avg_cpu_in_range(start_time, end_time)
                 cpu_carbon = self._compute_carbon(self.cpu_info['tdp'], avg_cpu, duration)
                 
@@ -1274,11 +1388,9 @@ class EcoTrace:
                 if self.gpu_info:
                     avg_gpu, avg_gpu_pwr = self._get_avg_gpu_in_range(start_time, end_time)
                     if avg_gpu_pwr is not None:
-                        # EXACT GPU MODE
                         gpu_energy_wh = (avg_gpu_pwr * duration) / self.SECONDS_PER_HOUR
                         gpu_carbon = (gpu_energy_wh / self.WATTS_PER_KILOWATT) * self.carbon_intensity
                     else:
-                        # ESTIMATION MODE
                         gpu_carbon = self._compute_carbon(self.gpu_info['tdp'], avg_gpu, duration, is_gpu=True)
                 
                 carbon_emitted = cpu_carbon + gpu_carbon
@@ -1290,10 +1402,8 @@ class EcoTrace:
 
     def __del__(self):
         """Ensures all background monitoring threads are stopped and resources released."""
-        self._stop_cpu_monitor()
-        self._stop_gpu_monitor()
         try:
-            import nvidia_ml_py as pynvml  # type: ignore
-            pynvml.nvmlShutdown()
-        except (ImportError, Exception) as e:
-            logger.debug(f"nvmlShutdown bypassed or failed: {e}")
+            self._stop_cpu_monitor()
+            self._stop_gpu_monitor()
+        except Exception:
+            pass

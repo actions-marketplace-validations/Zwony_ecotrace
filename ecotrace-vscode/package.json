@@ -98,11 +98,11 @@
     "test": "node ./out/test/runTest.js"
   },
   "devDependencies": {
-    "@types/vscode": "^1.120.0",
-    "@types/node": "25.x",
-    "typescript": "^6.0.3",
-    "eslint": "^10.4.0",
-    "@typescript-eslint/parser": "^8.59.3",
-    "@typescript-eslint/eslint-plugin": "^8.59.2"
+    "@types/vscode": "^1.134.0",
+    "@types/node": "26.x",
+    "typescript": "^7.0.2",
+    "eslint": "^10.9.1",
+    "@typescript-eslint/parser": "^8.68.0",
+    "@typescript-eslint/eslint-plugin": "^8.67.0"
   }
 }
