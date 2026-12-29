@@ -40,9 +40,10 @@ plugins:
   - mkdocstrings:
       handlers:
         python:
-          setup_commands:
-            - import sys
-            - sys.path.append(".")
+          paths: [.]
+          options:
+            show_source: true
+            show_root_heading: true
 
 extra_css:
   - stylesheets/extra.css
@@ -61,16 +62,36 @@ nav:
   - Usage: USAGE.md
   - API Reference: api.md
   - Architecture: ARCHITECTURE.md
+  - Academic Benchmarks:
+      - Technical Whitepaper: WHITE_PAPER.md
+      - Overview: benchmarks/index.md
+      - Accuracy vs. RAPL Counters: benchmarks/07_accuracy_validation.md
+      - Pandas vs. Polars (Data Engineering): benchmarks/01_pandas_vs_polars.md
+      - PyTorch vs. TensorFlow (ML Training): benchmarks/02_ml_training_frameworks.md
+      - Algorithmic Complexity (Sorting): benchmarks/03_sorting_algorithms.md
+      - Web Frameworks (Flask vs FastAPI): benchmarks/04_web_frameworks.md
+      - LLM Inference Scaling: benchmarks/05_llm_inference.md
+      - Regional Grid Arbitrage (15 Countries): benchmarks/06_regional_carbon.md
   - Integrations:
-      - Flask: USAGE.md
+      - LangChain (LLM Profiling): integrations/langchain.md
+      - Hugging Face Transformers: integrations/huggingface.md
       - FastAPI: USAGE.md
+      - Flask: USAGE.md
   - Community:
-      - Contributing: CONTRIBUTING.MD
-      - Code of Conduct: CODE_OF_CONDUCT.MD
-      - Security: SECURITY.MD
+      - Contributing: CONTRIBUTING.md
+      - Code of Conduct: CODE_OF_CONDUCT.md
+      - Security: SECURITY.md
       - Support: SUPPORT.md
+      - FAQ: FAQ.md
   - History:
       - Changelog: CHANGELOG.md
+      - v1.9.1: history/releases/RELEASE_v1.9.1.md
+      - v1.9.0: history/releases/RELEASE_v1.9.0.md
+      - v1.8.0: history/releases/RELEASE_v1.8.0.md
+      - v1.7.1: history/releases/RELEASE_v1.7.1.md
+      - v1.7.0: history/releases/RELEASE_v1.7.0.md
+      - v1.6.1: history/releases/RELEASE_v1.6.1.md
+      - v1.6.0: history/releases/RELEASE_v1.6.0.md
       - v1.5.1: history/releases/RELEASE_v1.5.1.md
       - v1.5.0: history/releases/RELEASE_v1.5.0.md
       - v1.4.3: history/releases/RELEASE_v1.4.3.md
@@ -102,5 +123,15 @@ markdown_extensions:
   - pymdownx.superfences
   - pymdownx.tabbed:
       alternate_style: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - attr_list
   - md_in_html
+  - tables
+  - def_list
+  - footnotes

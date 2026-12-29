@@ -1,8 +1,9 @@
 import os
 import sys
 import pytest
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
-from ecotrace.cli import main, _cmd_analyze, _cmd_export, _cmd_benchmark
+from ecotrace.cli import main, _cmd_analyze, _cmd_export, _cmd_benchmark, _print_function_table
 
 @pytest.fixture
 def dummy_script(tmp_path):
@@ -18,6 +19,78 @@ def test_cli_run_success(mock_run_path, dummy_script):
             main()
     mock_run_path.assert_called_once_with(dummy_script, run_name="__main__")
     assert exc.value.code == 0
+
+
+@pytest.fixture
+def export_environment(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("ecotrace.core.load_cli_config", lambda: {})
+    monkeypatch.setattr("ecotrace.core.identify_user_region", lambda: None)
+    monkeypatch.setattr("ecotrace.core.get_all_gpu_info", lambda *_: [])
+    monkeypatch.setattr(
+        "ecotrace.core.get_ram_info", lambda: {"total_gb": 8, "type": "DDR4"}
+    )
+    monkeypatch.setattr(
+        "ecotrace.core.get_cpu_info",
+        lambda *_: {"brand": "Test CPU", "cores": 1, "tdp": 10},
+    )
+    monkeypatch.setattr(
+        "ecotrace.core.HardwareMonitor",
+        lambda: SimpleNamespace(
+            rapl_available=False, apple_silicon_available=False,
+            get_cpu_energy_j=lambda: None,
+            estimate_cpu_power_w=lambda *_: 0.0,
+        ),
+    )
+    for name in (
+        "ECOTRACE_CLOUD_KEY", "GEMINI_API_KEY", "ECOTRACE_GRID_API_KEY"
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize("suffix", [".csv", ".CSV"])
+def test_cli_run_exports_csv_session(
+    dummy_script, tmp_path, export_environment, capsys, suffix
+):
+    import csv
+    import json
+
+    output = tmp_path / ("session" + suffix)
+    with patch.object(
+        sys, "argv", ["ecotrace", "run", "-o", str(output), dummy_script]
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main()
+    assert exc.value.code == 0
+    with output.open(newline="", encoding="utf-8") as report:
+        rows = list(csv.DictReader(report))
+    assert len(rows) == 1
+    assert rows[0]["region"]
+    assert rows[0]["run_id"]
+    assert float(rows[0]["duration_s"]) >= 0
+    assert float(rows[0]["total_carbon_gco2"]) >= 0
+    assert "cpu" in json.loads(rows[0]["hardware"])
+    console = capsys.readouterr().out
+    assert "Carbon Summary Report" in console
+    assert "[EXPORT] CSV report written:" in console
+
+
+def test_cli_run_output_defaults_to_json(
+    dummy_script, tmp_path, export_environment
+):
+    import json
+
+    output = tmp_path / "session.report"
+    with patch.object(
+        sys, "argv", ["ecotrace", "run", "--output", str(output), dummy_script]
+    ):
+        with pytest.raises(SystemExit) as exc:
+            main()
+    assert exc.value.code == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert "meta" in report
+    assert "summary" in report
+
 
 def test_cli_run_file_not_found(capsys):
     test_args = ["ecotrace", "run", "non_existent_file.py"]
@@ -51,6 +124,169 @@ def test_cli_analyze_success(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "dummy_func" in captured.out
     assert "0.5" in captured.out
+
+def test_cli_analyze_table_flag(tmp_path, capsys):
+    csv_file = tmp_path / "table_log.csv"
+    csv_file.write_text(
+        "Date,Function,Duration(s),Carbon(gCO2),Region,AvgCPU(%),FilePath,Line\n"
+        "2026-04-23 12:00,hot_loop,1.0,0.5,TR,10.0,dummy.py,1\n"
+        "2026-04-23 12:01,io_task,2.0,0.4,TR,20.0,dummy.py,2\n"
+    )
+
+    class Args:
+        file = str(csv_file)
+        table = True
+
+    _cmd_analyze(Args())
+    out = capsys.readouterr().out
+
+    assert "+---" in out
+    assert "| Function" in out
+    assert "| hot_loop" in out
+    assert "| io_task" in out
+    # The TOTAL row aggregates every row in the log
+    assert "| TOTAL" in out
+    assert "0.90000000" in out
+    assert "3.0000" in out
+    # Every table row is properly closed by a border character
+    for line in out.splitlines():
+        if line.startswith("|"):
+            assert line.endswith("|")
+
+def test_cli_analyze_table_fits_narrow_terminal(tmp_path, capsys, monkeypatch):
+    """Regression: on a 40-column terminal the table must stay within width."""
+    csv_file = tmp_path / "narrow_log.csv"
+    csv_file.write_text(
+        "Date,Function,Duration(s),Carbon(gCO2),Region,AvgCPU(%),FilePath,Line\n"
+        "2026-04-23 12:00,preprocess_batch,1.0,0.5,TR,10.0,dummy.py,1\n"
+    )
+
+    class Args:
+        file = str(csv_file)
+        table = True
+
+    monkeypatch.setattr(
+        "shutil.get_terminal_size", lambda *args, **kwargs: os.terminal_size((40, 20))
+    )
+
+    _cmd_analyze(Args())
+    out = capsys.readouterr().out
+
+    # Calls column is dropped in the compact layout for very narrow terminals
+    assert "Calls" not in out
+    assert "| Function" in out
+    assert "| TOTAL" in out
+    table_lines = [l for l in out.splitlines() if l.startswith(("|", "+"))]
+    assert table_lines
+    assert max(len(l) for l in table_lines) <= 40
+
+def test_cli_analyze_table_standard_layout_on_wide_terminal(tmp_path, capsys, monkeypatch):
+    csv_file = tmp_path / "wide_log.csv"
+    csv_file.write_text(
+        "Date,Function,Duration(s),Carbon(gCO2),Region,AvgCPU(%),FilePath,Line\n"
+        "2026-04-23 12:00,hot_loop,1.0,0.5,TR,10.0,dummy.py,1\n"
+    )
+
+    class Args:
+        file = str(csv_file)
+        table = True
+
+    monkeypatch.setattr(
+        "shutil.get_terminal_size", lambda *args, **kwargs: os.terminal_size((80, 24))
+    )
+
+    _cmd_analyze(Args())
+    out = capsys.readouterr().out
+
+    assert "| Calls" in out
+    assert "| TOTAL" in out
+    table_lines = [l for l in out.splitlines() if l.startswith(("|", "+"))]
+    assert table_lines
+    assert max(len(l) for l in table_lines) <= 80
+
+def test_cli_analyze_table_truncates_long_names(tmp_path, capsys):
+    csv_file = tmp_path / "long_name_log.csv"
+    long_name = "very_long_function_name_" * 3
+    csv_file.write_text(
+        "Date,Function,Duration(s),Carbon(gCO2),Region,AvgCPU(%),FilePath,Line\n"
+        f"2026-04-23 12:00,{long_name},1.0,0.5,TR,10.0,dummy.py,1\n"
+    )
+
+    class Args:
+        file = str(csv_file)
+        table = True
+
+    _cmd_analyze(Args())
+    out = capsys.readouterr().out
+
+    assert "..." in out
+    # Table lines stay bounded regardless of the raw function name length
+    table_lines = [line for line in out.splitlines() if line.startswith("|")]
+    assert table_lines
+    assert all(len(line) <= 72 for line in table_lines)
+
+def test_cli_analyze_table_empty_log(tmp_path, capsys):
+    csv_file = tmp_path / "empty_log.csv"
+    csv_file.write_text(
+        "Date,Function,Duration(s),Carbon(gCO2),Region,AvgCPU(%),FilePath,Line\n"
+    )
+
+    class Args:
+        file = str(csv_file)
+        table = True
+
+    _cmd_analyze(Args())
+    out = capsys.readouterr().out
+
+    # Graceful degradation: the empty-log notice, no table artifacts
+    assert "no measurements recorded" in out
+    assert "| Function" not in out
+    assert "+---" not in out
+
+def test_cli_analyze_default_output_has_no_table(tmp_path, capsys):
+    csv_file = tmp_path / "plain_log.csv"
+    csv_file.write_text(
+        "Date,Function,Duration(s),Carbon(gCO2),Region,AvgCPU(%),FilePath,Line\n"
+        "2026-04-23 12:00,dummy_func,1.0,0.5,TR,10.0,dummy.py,1\n"
+    )
+
+    class Args:
+        file = str(csv_file)
+
+    _cmd_analyze(Args())
+    out = capsys.readouterr().out
+
+    assert "dummy_func" in out
+    assert "0.5" in out
+    assert "| Function" not in out
+    assert "+---" not in out
+
+def test_cli_analyze_table_flag_via_main(tmp_path, capsys):
+    csv_file = tmp_path / "main_log.csv"
+    csv_file.write_text(
+        "Date,Function,Duration(s),Carbon(gCO2),Region,AvgCPU(%),FilePath,Line\n"
+        "2026-04-23 12:00,dummy_func,1.0,0.5,TR,10.0,dummy.py,1\n"
+    )
+    test_args = ["ecotrace", "analyze", "-f", str(csv_file), "--table"]
+    with patch.object(sys, 'argv', test_args):
+        main()
+    out = capsys.readouterr().out
+
+    assert "| Function" in out
+    assert "| TOTAL" in out
+    assert "0.50000000" in out
+
+
+def test_cli_function_table_terminal_widths(capsys):
+    funcs = [("compute_heavy", {"calls": 5, "carbon": 0.0025, "duration": 1.25})]
+    for width in (20, 25, 27, 35, 45, 60, 100):
+        with patch("shutil.get_terminal_size", return_value=os.terminal_size((width, 24))):
+            _print_function_table(funcs, total_carbon=0.0025, total_duration=1.25)
+            out = capsys.readouterr().out
+            assert "| Function" in out
+            assert "| TOTAL" in out
+            assert "0.00250000" in out
+
 
 def test_cli_export_invalid_format(capsys):
     class Args:
@@ -228,3 +464,125 @@ def test_cli_reset_success(tmp_path, capsys):
     assert not os.path.exists(csv_file)
 
 
+_LOG_HEADER = "Date,Function,Duration(s),Carbon(gCO2),Region,AvgCPU(%),FilePath,Line,RunID,RunLabel\n"
+
+
+def _write_two_run_log(path):
+    path.write_text(
+        _LOG_HEADER
+        + "2026-12-01 10:00:00,old_func,1.0,5.00000000,TR,10.00,a.py,1,run_old,\n"
+        + "2026-12-02 10:00:00,work,1.0,0.40000000,TR,10.00,s.py,3,run_new,\n"
+        + "2026-12-02 10:00:01,cli::s.py,1.5,0.50000000,TR,10.00,N/A,N/A,run_new,\n"
+    )
+
+
+def test_cli_gate_uses_latest_run_and_counts_script_once(tmp_path, capsys):
+    """gate checks the latest run and counts an `ecotrace run` script once."""
+    log = tmp_path / "ecotrace_log.csv"
+    _write_two_run_log(log)
+    with patch.object(sys, "argv", ["ecotrace", "gate", "--budget", "1.0", "-f", str(log)]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+    out = capsys.readouterr().out
+    assert exc.value.code == 0
+    assert "latest run (run_new)" in out
+    assert "0.50000000" in out
+
+    with patch.object(sys, "argv", ["ecotrace", "gate", "--budget", "1.0", "--all", "-f", str(log)]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+    assert exc.value.code == 1
+    assert "5.50000000" in capsys.readouterr().out
+
+
+def test_cli_gate_legacy_log_without_runid_counts_all_rows(tmp_path, capsys):
+    log = tmp_path / "legacy.csv"
+    log.write_text(
+        "Date,Function,Duration(s),Carbon(gCO2),Region\n"
+        "2026-01-01 10:00:00,a,1.0,0.6,TR\n"
+        "2026-01-02 10:00:00,b,1.0,0.6,TR\n"
+    )
+    with patch.object(sys, "argv", ["ecotrace", "gate", "--budget", "1.0", "-f", str(log)]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+    assert exc.value.code == 1
+
+
+def test_cli_analyze_defaults_to_latest_run(tmp_path, capsys):
+    log = tmp_path / "ecotrace_log.csv"
+    _write_two_run_log(log)
+    _cmd_analyze(SimpleNamespace(file=str(log), table=False, all=False))
+    out = capsys.readouterr().out
+    assert "old_func" not in out
+    assert "Total Carbon   : 0.50000000 gCO2" in out
+
+    _cmd_analyze(SimpleNamespace(file=str(log), table=False, all=True))
+    out = capsys.readouterr().out
+    assert "old_func" in out
+    assert "Total Carbon   : 5.50000000 gCO2" in out
+
+
+def test_cli_history_counts_script_once(tmp_path, capsys):
+    log = tmp_path / "ecotrace_log.csv"
+    _write_two_run_log(log)
+    with patch.object(sys, "argv", ["ecotrace", "history", "-f", str(log)]):
+        main()
+    out = capsys.readouterr().out
+    run_new_line = next(line for line in out.splitlines() if "run_new" in line)
+    assert run_new_line.strip().endswith("0.50000000")
+
+
+def test_cli_run_imports_sibling_modules_and_restores_state(tmp_path, export_environment):
+    """`ecotrace run main.py` must find modules next to main.py, like `python main.py`."""
+    (tmp_path / "helper.py").write_text("VALUE = 42\n")
+    script = tmp_path / "main.py"
+    script.write_text(
+        "import os, sys, helper\n"
+        "assert helper.VALUE == 42\n"
+        "assert sys.argv == [sys.argv[0], '--flag']\n"
+        "open('seen_run_id.txt', 'w').write(os.environ['ECOTRACE_RUN_ID'])\n"
+    )
+    other_dir = tmp_path / "elsewhere"
+    other_dir.mkdir()
+    os.chdir(other_dir)
+    path_before = sys.path[:]
+    with patch.object(sys, "argv", ["ecotrace", "run", str(script), "--flag"]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+    assert exc.value.code == 0
+    assert (other_dir / "seen_run_id.txt").read_text()
+    assert sys.path == path_before
+    assert "ECOTRACE_RUN_ID" not in os.environ
+    sys.modules.pop("helper", None)
+
+
+def test_cli_run_nested_tracking_shares_run_id(tmp_path, export_environment):
+    """Functions tracked inside a script run by the CLI join the CLI's run."""
+    script = tmp_path / "s.py"
+    script.write_text(
+        "from ecotrace import EcoTrace\n"
+        "eco = EcoTrace(region_code='TR', check_updates=False, quiet=True, session_summary=False)\n"
+        "@eco.track\n"
+        "def w():\n"
+        "    return sum(range(1000))\n"
+        "w()\n"
+    )
+    with patch.object(sys, "argv", ["ecotrace", "run", str(script), "-r", "TR"]):
+        with pytest.raises(SystemExit):
+            main()
+    import csv as _csv
+    with open(tmp_path / "ecotrace_log.csv", encoding="utf-8") as f:
+        rows = list(_csv.DictReader(f))
+    assert {r["Function"] for r in rows} == {"w", "cli::s.py"}
+    assert len({r["RunID"] for r in rows}) == 1
+
+
+def test_cli_run_script_error_prints_traceback(tmp_path, export_environment, capsys):
+    script = tmp_path / "boom.py"
+    script.write_text("def inner():\n    raise ValueError('boom')\ninner()\n")
+    with patch.object(sys, "argv", ["ecotrace", "run", str(script)]):
+        with pytest.raises(SystemExit) as exc:
+            main()
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert "Traceback" in err and "inner" in err

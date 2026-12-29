@@ -4,6 +4,107 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.1] - 2026-12-11
+
+### Added
+
+- `EcoTrace(offline=True)` turns off every network request, and `ECOTRACE_NO_UPDATE_CHECK=1` skips the update check.
+- `--all` for `ecotrace gate`, `analyze` and `export`, and `all_runs=True` for `generate_pdf_report()` and `export_json()`.
+
+### Changed
+
+- `ecotrace gate`, `ecotrace analyze`, PDF reports and JSON exports use the latest run by default instead of the whole CSV history. Pass `--all` to include every run.
+- The update check logs a message instead of prompting or upgrading the package.
+- `~/.ecotrace/config.json` is written with owner-only permissions. `ecotrace login` reads the key at a hidden prompt, no longer prints part of it, and rejects `http://` endpoints other than localhost.
+- `ecotrace gate --region` is ignored and says so.
+
+### Fixed
+
+- Remove the one-second delay added to every tracked call, request and test, and restore accurate CPU averages.
+- Detect NVIDIA GPUs by importing `pynvml`, the module that `nvidia-ml-py` installs.
+- `OfflineEmissionsTracker` no longer makes network requests.
+- Register the pytest plugin so `pytest --ecotrace` works without `-p`.
+- `ecotrace run` finds modules next to the script, restores `sys.path` and `sys.argv`, prints a traceback on errors and counts the script once in totals.
+- `ecotrace history`, `diff` and `trends` count each run once.
+- Fix charts overlapping text and tables in the PDF report.
+- Ask for `sudo` only when RAPL counters exist but cannot be read.
+- Show only the exceeded message when a budget is exceeded in one step.
+- Correct the README `ecotrace run` example, version references, region coverage, `@eco.track` documentation and supported versions.
+- Tests no longer call external services or write to the real home directory.
+
+## [1.9.0] - 2026-11-22
+
+### Added
+
+- The Prometheus Pushgateway exporter sends carbon and duration gauges grouped by function and run (#232, #250).
+- Markdown and HTML reports render session summaries, including cumulative energy from EcoTrace.get_summary() (#183, #252).
+- A Polars profiling example and tests show how to track eager operations and lazy pipelines (#195, #251).
+- A CI/CD and Docker FAQ documents troubleshooting and sensor fallbacks (#215, #248).
+
+### Changed
+
+- Python 3.11 or later is required. Upgrade Python before installing this release on Python 3.8, 3.9, or 3.10.
+- CI runs Python 3.11 through 3.14 on Ubuntu 24.04.
+
+### Fixed
+
+- Use the correct README filename in package metadata on case-sensitive filesystems.
+
+## [1.8.0] - 2026-11-01
+
+### Added
+- **Discord & Slack Card Exporters (`WebhookExporter`)**: Added `format="discord"` and `format="slack"` support to `WebhookExporter`. Builds structured Discord embeds with budget-aware green/red color signaling based on `carbon_limit`, and Slack Block Kit metric sections with fallback plain text (contributed by @Aqureshi106 in #229).
+- **CLI Session CSV Export (`ecotrace run --output`)**: Supported exporting run summaries directly into `.csv` files via `ecotrace run -o session.csv` or `--output`, serializing nested dictionaries into cell JSON with zero new dependencies (contributed by @awais-ur-rehman in #233).
+- **FastAPI Reference Example**: Added `examples/fastapi_tracking.py` demonstrating `EcoTraceMiddleware` request instrumentation, custom carbon response headers (`X-Eco-*`), and endpoint health/compute profiling (contributed by @Vritika22Mandapaka in #228).
+- **Next-Gen CPU Specification Profiles**: Expanded hardware database (`ecotrace/cpu_data.csv`) with TDP and core mappings for Apple Silicon M4 Pro/Max, Intel Core Ultra (Arrow Lake / Meteor Lake 285K, 265K, 245K, 185H, 155H, 125H), and AMD Ryzen 9000 Zen 5 series (9950X, 9900X, 9700X, 9600X).
+- **Official Ecosystem Integration Guides**: Added comprehensive reference docs for LangChain callback tracking (`docs/integrations/langchain.md`) and HuggingFace Transformers trainer callbacks (`docs/integrations/huggingface.md`).
+
+## [1.7.1] - 2026-10-20
+
+### Fixed
+- **Terminal ASCII Table Bounds Guard (`ecotrace analyze --table`)**: Fixed an `IndexError: tuple index out of range` crash triggered when terminal width is narrower than 28 columns by strictly aligning data cells to rendered header columns. Added automated matrix unit tests covering 20 to 100 column widths.
+- **In-Memory CPU Specification Caching**: Added `functools.lru_cache(maxsize=1)` to `load_tdp_database` in `cpu.py`, eliminating redundant disk I/O and parsing of `cpu_data.csv` (6,980+ rows) across successive `EcoTrace()` and `EmissionsTracker()` instances.
+- **Defensive LangChain Tracking Isolation**: Protected `_begin` and `_finish` lifecycle hooks in `EcoTraceLangChainCallback` with exception guards to ensure telemetry anomalies never crash host LLM inference or RAG workflows.
+- **Container Environment Safeguards**: Guaranteed non-null logical CPU core resolution (`psutil.cpu_count() or 1`) for restricted Docker/LXC container environments.
+- **Hardware Configuration Completeness**: Added explicit `"nvidia": 150.0` default entry to `GPU_TDP_DEFAULTS` in `constants.json`.
+
+## [1.7.0] - 2026-09-30
+
+### Added
+- **LangChain Integration (`EcoTraceLangChainCallback`)**: Native callback handler (`ecotrace.callbacks.langchain`) that measures process-scoped energy and carbon for every LLM and chat model call made through LangChain, including chains and agents. Concurrent calls are tracked independently per `run_id`, failed calls are cleaned up via `on_llm_error`, and provider token usage is recorded when available. LangChain is lazy-imported and remains an optional dependency. Includes `examples/langchain_tracking.py` and `tests/test_langchain_callback.py` (contributed by @Gthejesraj in #198).
+- **Global Grid Database Expansion (200+ Countries/Zones)**: Upgraded `CARBON_INTENSITY_MAP` in `constants.json` with verified country-level generation intensity data from the Ember Climate 2025/2026 dataset, providing offline local carbon intensity resolution across 209 countries and territories with zero configuration.
+- **Terminal ASCII Analysis Table (`ecotrace analyze --table`)**: Added bordered per-function breakdown table with responsive terminal width auto-scaling, column totals, and zero new third-party dependencies (contributed by @hajar-benhadj in #197 / #199).
+
+### Changed
+- **Unified Hardware Specification Resolution**: Cleaned up legacy hardcoded `TDP_MAP` in `constants.json` and `cpu.py`, unifying x86 and Apple Silicon processor resolution directly against the verified 6,980+ CPU specification dataset (`cpu_data.csv`).
+- **OpenSSF Security & Dependency Pinning**: Enforced GitHub branch protection status checks, established `.github/CODEOWNERS`, configured `codecov.yml` exclusion boundaries, and pinned continuous integration dependencies across Python 3.8 through 3.14-dev matrix jobs.
+
+## [1.6.1] - 2026-09-18
+
+### Added
+- **HuggingFace Transformers Integration (`EcoTraceHuggingFaceCallback`)**: Native callback module (`ecotrace.callbacks.huggingface`) providing seamless integration with HuggingFace `Trainer`. Delivers automatic per-step carbon logging into `state.log_history`, per-epoch metric evaluation, and consolidated emissions reporting upon training completion.
+- **CodeCarbon-Compatible API (`ecotrace.tracker`)**: Compatibility module exporting `EmissionsTracker`, `OfflineEmissionsTracker`, and `track_emissions` from top-level `ecotrace`, enabling projects already using the CodeCarbon API surface to adopt EcoTrace with minimal migration effort.
+- **Case 08 Instrumentation Overhead Benchmark**: Added empirical benchmark (`benchmarks/08_ecotrace_vs_codecarbon.py`) and academic article (`benchmarks/articles/08_ecotrace_vs_codecarbon.md`) comparing design tradeoffs between high-frequency process-scoped sampling (50ms) and periodic system-wide polling (15s) in carbon tracking libraries.
+- **Zenodo DOI Archival Metadata (`.zenodo.json`)**: Added standardized Zenodo metadata configuration for automated citable DOI minting upon GitHub release tagging.
+
+### Changed
+- **Benchmark Suite Harmonization**: Renamed initial benchmark to `benchmarks/01_pandas_vs_polars.py` and updated suite registry in `benchmarks/README.md` to cleanly index Studies 01 through 08.
+- **Strict IDE Diagnostic & Type Integrity**: Resolved all 21 type checker diagnostics (Pyrefly / Pylance) across benchmark runners, whitepaper PDF generator (enforcing integer font sizes), and report dispatcher.
+- **Repository Cleanliness**: Enhanced `.gitignore` to automatically filter all generated CSV run logs across benchmarks and workspaces.
+
+## [1.6.0] - 2026-09-13
+
+### Added
+- **Multi-GPU Automatic Tracking & Aggregation**: Automated discovery of all available NVIDIA GPUs via NVML device enumeration (`get_all_gpu_info`) with continuous 50ms multi-GPU power measurement and aggregation (`get_all_gpu_power_w`).
+- **Telemetry Hardware Reporting**: Added multi-device GPU array reporting (GPU count, device models, combined TDP) to startup logs, session summaries, and exported JSON/CSV artifacts.
+- **DDR3 RAM Speed Detection**: Added memory clock frequency evaluation (800–2133 MHz) via `dmidecode` and WMI with calibrated DDR3 power factor (0.500 W/GB) for legacy enterprise architectures.
+- **Cloud Exporter Offline Disk Retry Queue**: Persistent local disk queue (`~/.ecotrace/retry_queue`) with automatic chronological FIFO queue flushing (50-entry ceiling) on network recovery.
+- **Security Policy Update**: Added `v1.6.x` to the active supported versions table in `SECURITY.MD`.
+
+### Changed
+- **Deprecated Single `gpu_index` Parameter**: Standardized multi-device monitoring across all GPUs; supplying `gpu_index > 0` emits a backward-compatible `DeprecationWarning`.
+- **Static Type Safety & Diagnostics Overhaul**: Eliminated `# type: ignore` pragmas in favor of explicit `TYPE_CHECKING` imports and runtime type narrowing, achieving clean IDE diagnostics under Pyright and Pylance.
+
 ## [1.5.1] - 2026-08-15
 
 ### Fixed

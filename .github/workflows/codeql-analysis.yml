@@ -1,6 +1,3 @@
-# 🛡️ EcoTrace: CodeQL Security Scanning
-# Automated Static Analysis for Python and TypeScript/JavaScript.
-
 name: "EcoTrace Security Scan"
 
 on:
@@ -9,7 +6,9 @@ on:
   pull_request:
     branches: [ "main" ]
   schedule:
-    - cron: '30 1 * * 1' # Runs at 01:30 every Monday
+    - cron: '30 1 * * 1'
+
+permissions: read-all
 
 jobs:
   analyze:
@@ -24,27 +23,20 @@ jobs:
       fail-fast: false
       matrix:
         language: [ 'javascript-typescript', 'python' ]
-        # CodeQL supports [ 'c-cpp', 'csharp', 'go', 'java-kotlin', 'javascript-typescript', 'python', 'ruby', 'swift' ]
-        # Use only 'javascript-typescript' and 'python' for EcoTrace.
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    # Initializes the CodeQL tools for scanning.
     - name: Initialize CodeQL
-      uses: github/codeql-action/init@v3
+      uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         languages: ${{ matrix.language }}
-        # If you wish to specify custom queries:
-        # queries: security-extended,security-and-quality
 
-    # Autobuild attempts to build any compiled languages.
-    # Note: Python and JS/TS do not strictly require a build step for CodeQL.
     - name: Autobuild
-      uses: github/codeql-action/autobuild@v3
+      uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v3
+      uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
       with:
         category: "/language:${{matrix.language}}"

@@ -1,27 +1,27 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = [
+    "setuptools>=84.2.1",
+    "wheel",
+]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ecotrace"
-version = "1.5.1"
-description = "EcoTrace: High-precision carbon tracking engine for production Python. Function-level CPU/GPU emission measurement with 50ms continuous sampling, 6,980+ CPU TDP database, and audit-ready PDF reporting."
-keywords = ["carbon-footprint", "energy-efficiency", "green-computing", "sustainability", "metrics", "cpu-monitoring", "gpu-monitoring"]
+version = "1.9.1"
+description = "EcoTrace: High-precision energy (Joules/kWh), latency, and carbon profiler for Python & LLMs. Process-scoped hardware telemetry with 50ms sampling, RAPL/NVML support, and zero configuration."
+keywords = ["profiler", "energy-efficiency", "finops", "latency", "llm-profiling", "langchain", "carbon-footprint", "green-computing", "cpu-monitoring", "gpu-monitoring"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14"
 ]
-readme = "README.MD"
-requires-python = ">=3.8"
+readme = "README.md"
+requires-python = ">=3.11"
 
 authors = [
   { name="Emre Ozkal", email="ecotraceteam@gmail.com" }
@@ -49,6 +49,9 @@ all = ["nvidia-ml-py", "google-generativeai", "starlette", "flask", "django", "c
 [project.scripts]
 ecotrace = "ecotrace.cli:main"
 
+[project.entry-points.pytest11]
+"ecotrace.plugins.pytest_plugin" = "ecotrace.plugins.pytest_plugin"
+
 [project.urls]
 Homepage = "https://github.com/Zwony/ecotrace"
 Repository = "https://github.com/Zwony/ecotrace"
@@ -61,6 +64,23 @@ ecotrace = ["*.json", "*.csv"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+norecursedirs = ["tests/manual"]
+pythonpath = ["."]
 
 [tool.pyright]
 extraPaths = ["ecotrace-website/backend"]
+
+[tool.coverage.run]
+source = ["ecotrace"]
+omit = [
+    "ecotrace/__main__.py",
+]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+]
